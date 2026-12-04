@@ -78,6 +78,7 @@
           </div>
           <div id="analise-mes"><p class="sub">A IA analisa os lançamentos do mês e aponta assinaturas, parcelamentos, tarifas, cobranças suspeitas e onde economizar.</p>
             <button class="btn largo" id="btn-analise-mes">Gerar análise</button></div>
+          <button class="btn largo btn-chat" id="btn-abrir-chat">💬 Perguntar à IA</button>
         </div>
 
         <div class="card">
@@ -237,6 +238,26 @@
         <button type="button" class="btn perigo hidden" id="btn-excluir-gasto">Excluir</button>
         <button type="submit" class="btn primario">Salvar</button>
       </div>
+    </form>
+  </dialog>
+
+  <!-- ===== Conversa com a IA ===== -->
+  <dialog id="dlg-chat" class="sheet chat" aria-labelledby="chat-titulo">
+    <div class="chat-topo">
+      <div>
+        <h3 id="chat-titulo">💬 Pergunte à IA</h3>
+        <small id="chat-escopo" class="sub"></small>
+      </div>
+      <div class="chat-topo-acoes">
+        <button type="button" class="btn-mini" id="btn-chat-limpar" title="Nova conversa">🗑️</button>
+        <button type="button" class="btn-mini" data-fechar title="Fechar" aria-label="Fechar">✕</button>
+      </div>
+    </div>
+    <div class="chat-msgs" id="chat-msgs" aria-live="polite"></div>
+    <div class="chat-sugestoes" id="chat-sugestoes"></div>
+    <form class="chat-form" id="form-chat">
+      <textarea id="chat-inp" rows="1" maxlength="1500" placeholder="Pergunte sobre suas finanças…" aria-label="Sua pergunta"></textarea>
+      <button type="submit" class="btn primario" id="btn-chat-enviar" aria-label="Enviar">➤</button>
     </form>
   </dialog>
 

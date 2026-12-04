@@ -873,6 +873,118 @@ function renderAnalise(el, a) {
     <small class="rodape-ia">Análise gerada por IA (${esc(a.modelo)}). Confira os valores antes de tomar decisões.</small>`;
 }
 
+// ---------- Conversa com a IA ----------
+// Uma conversa por mês + visão (Tudo/Casal/Meus), guardada na sessão do navegador
+const SUGESTOES_INICIAIS = [
+  'Onde estamos gastando mais este mês?',
+  'Comparado ao mês passado, o que mudou?',
+  'Quais assinaturas temos?',
+  'Quanto dá para guardar por mês?',
+  'Como estão nossos cofrinhos?',
+];
+const chaveChat = () => `fc_chat|${state.mes}|${state.visao}`;
+function lerChat() {
+  try { const c = JSON.parse(sessionStorage.getItem(chaveChat()) || 'null'); if (c && Array.isArray(c.msgs)) return c; } catch { /* sem armazenamento */ }
+  return { msgs: [], sugestoes: SUGESTOES_INICIAIS };
+}
+function gravarChat(c) { try { sessionStorage.setItem(chaveChat(), JSON.stringify(c)); } catch { /* sem armazenamento */ } }
+
+// Markdown simples da resposta (negrito, itálico, listas, parágrafos) — sempre a partir de texto escapado
+function mdSimples(texto) {
+  const inline = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/(^|[\s(])\*(?!\s)(.+?)\*(?=[\s).,!?:;]|$)/g, '$1<i>$2</i>');
+  const out = [];
+  let lista = null;
+  const fechar = () => { if (lista) { out.push(`<${lista.tag}>${lista.itens.map((i) => `<li>${i}</li>`).join('')}</${lista.tag}>`); lista = null; } };
+  for (const bruta of String(texto).split('\n')) {
+    const l = bruta.trim();
+    const ul = l.match(/^[-•*]\s+(.*)$/);
+    const ol = l.match(/^\d+[.)]\s+(.*)$/);
+    if (ul || ol) {
+      const tag = ul ? 'ul' : 'ol';
+      if (lista?.tag !== tag) { fechar(); lista = { tag, itens: [] }; }
+      lista.itens.push(inline((ul || ol)[1]));
+    } else {
+      fechar();
+      if (l) out.push(`<p>${inline(l.replace(/^#+\s*/, ''))}</p>`);
+    }
+  }
+  fechar();
+  return out.join('');
+}
+
+function abrirChat(pergunta) {
+  if (!state.config?.analiseIaHabilitada) return toast('Conversa com IA não configurada.');
+  const visao = { todos: 'tudo o que você vê', casal: 'só os do casal', meus: 'só os seus' }[state.visao] || '';
+  $('#chat-escopo').textContent = `${mesLabel(state.mes)} · ${visao} · últimos 12 meses`;
+  renderChat();
+  const dlg = $('#dlg-chat');
+  if (!dlg.open) dlg.showModal();
+  if (pergunta) enviarChat(pergunta);
+  else setTimeout(() => $('#chat-inp').focus(), 50);
+}
+
+function renderChat() {
+  const c = lerChat();
+  const box = $('#chat-msgs');
+  box.innerHTML = c.msgs.length
+    ? c.msgs.map((m) => (m.role === 'user'
+      ? `<div class="chat-msg user">${esc(m.content)}</div>`
+      : `<div class="chat-msg assistant">${mdSimples(m.content)}</div>`)).join('')
+      + (c.modelo ? `<small class="chat-rodape">Respostas geradas por IA (${esc(c.modelo)}). Confira os valores antes de decidir.</small>` : '')
+    : `<p class="chat-boas-vindas">Pergunte o que quiser sobre os gastos, entradas, cofrinhos e parcelamentos de vocês — ou tire dúvidas de finanças.<br>A IA vê os lançamentos que você pode ver no app.</p>`;
+  if (state.chatEnviando) box.insertAdjacentHTML('beforeend', '<div class="chat-msg assistant chat-digitando" aria-label="A IA está escrevendo"><span></span><span></span><span></span></div>');
+  if (state.chatErro) {
+    box.insertAdjacentHTML('beforeend', `<div class="chat-msg assistant erro-chat">${erroAnaliseHtml(state.chatErro)}<button type="button" class="btn" id="btn-chat-repetir">↻ Tentar novamente</button></div>`);
+    $('#btn-chat-repetir').addEventListener('click', () => enviarChat());
+  }
+  const sug = state.chatEnviando || state.chatErro ? [] : (c.sugestoes || []);
+  $('#chat-sugestoes').innerHTML = sug.map((s) => `<button type="button">${esc(s)}</button>`).join('');
+  $$('#chat-sugestoes button').forEach((b, i) => b.addEventListener('click', () => enviarChat(sug[i])));
+  $('#btn-chat-enviar').disabled = !!state.chatEnviando;
+  $('#btn-chat-limpar').classList.toggle('hidden', !c.msgs.length);
+  box.scrollTop = box.scrollHeight;
+}
+
+// pergunta = texto novo; sem pergunta = repetir a última (após erro)
+async function enviarChat(pergunta) {
+  if (state.chatEnviando) return;
+  const c = lerChat();
+  if (pergunta !== undefined) {
+    const t = String(pergunta).trim();
+    if (!t) return;
+    c.msgs.push({ role: 'user', content: t });
+  }
+  if (!c.msgs.length || c.msgs[c.msgs.length - 1].role !== 'user') return;
+  gravarChat(c);
+  const chave = chaveChat();
+  state.chatEnviando = true;
+  state.chatErro = null;
+  renderChat();
+  try {
+    const r = await api('/api/analise', {
+      method: 'POST',
+      body: { modo: 'chat', mes: state.mes, visao: state.visao, mensagens: c.msgs.slice(-12), analise: state.analises[chaveAnalise()] || null },
+    });
+    c.msgs.push({ role: 'assistant', content: r.resposta });
+    c.sugestoes = r.sugestoes || [];
+    c.modelo = r.modelo;
+    if (chave === chaveChat()) gravarChat(c);
+    else try { sessionStorage.setItem(chave, JSON.stringify(c)); } catch { /* sem armazenamento */ }
+  } catch (e) {
+    state.chatErro = e;
+  } finally {
+    state.chatEnviando = false;
+    if ($('#dlg-chat').open) renderChat();
+  }
+}
+
+function limparChat() {
+  if (!confirm('Começar uma nova conversa? As mensagens desta conversa serão apagadas.')) return;
+  try { sessionStorage.removeItem(chaveChat()); } catch { /* sem armazenamento */ }
+  state.chatErro = null;
+  renderChat();
+}
+
 // ---------- Cofrinhos (metas do casal e individuais) ----------
 const EMOJIS_COFRE = ['🐷', '✈️', '🏠', '🚗', '🎓', '💍', '👶', '🏖️', '🛟', '🎮', '💻', '🐶', '🎁', '💰'];
 
@@ -2230,6 +2342,23 @@ function ligarEventos() {
   $('#btn-analise-mes').addEventListener('click', () => analisarMes());
   $('#btn-analise-atualizar').addEventListener('click', () => analisarMes(true));
   $('#btn-analise-import').addEventListener('click', analisarImportacao);
+  $('#btn-abrir-chat').addEventListener('click', () => abrirChat());
+  $('#btn-chat-limpar').addEventListener('click', limparChat);
+  $('#dlg-chat').addEventListener('close', () => { state.chatErro = null; });
+  $('#form-chat').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const inp = $('#chat-inp');
+    const t = inp.value;
+    if (!t.trim() || state.chatEnviando) return;
+    inp.value = '';
+    inp.style.height = '';
+    enviarChat(t);
+  });
+  $('#chat-inp').addEventListener('keydown', (ev) => {
+    // Enter envia; Shift+Enter quebra a linha (no celular o teclado continua quebrando linha normalmente)
+    if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing && matchMedia('(pointer: fine)').matches) { ev.preventDefault(); $('#form-chat').requestSubmit(); }
+  });
+  $('#chat-inp').addEventListener('input', (ev) => { const t = ev.target; t.style.height = ''; t.style.height = `${Math.min(120, t.scrollHeight)}px`; });
   $('#btn-sair').addEventListener('click', () => { if (confirm('Sair do aplicativo?')) sair(); });
   $$('[data-mes]').forEach((b) => b.addEventListener('click', () => { mudarMes(deslocarMes(state.mes, Number(b.dataset.mes))); atualizarView(); }));
   // Tocar no nome do mês abre um seletor para pular direto para qualquer mês

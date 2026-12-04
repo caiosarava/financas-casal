@@ -5,10 +5,14 @@
 //   → analisa os lançamentos do mês que o usuário pode ver (lidos da planilha), comparando com o mês anterior.
 // POST { modo: 'importacao', transacoes: [...], tipoDocumento, vencimento, banco, nomeArquivo }
 //   → analisa o extrato/fatura recém-enviado, antes ou depois de salvar.
+// POST { modo: 'chat', mes, visao, mensagens: [{ role: 'user'|'assistant', content }], analise? }
+//   → conversa: responde a última pergunta com base nos dados que o usuário pode ver
+//     (12 meses de totais, lançamentos detalhados de 3 meses, cofrinhos e parcelamentos de fatura).
 import { gerarJson, provedoresAtivos } from '../lib/ia.js';
 import { handler, HttpError, requireUser, userNames } from '../lib/auth.js';
 import { readAll } from '../lib/sheets.js';
 import { TIPOS_FORA_DO_SALDO } from '../lib/categorias.js';
+import { calcular as calcularParcelamento } from './parcelamentos.js';
 
 const MAX_LINHAS = 1500;
 
@@ -125,6 +129,144 @@ ${linhas(lista.sort((a, b) => a.data.localeCompare(b.data)))}`,
   };
 }
 
+// ---------- Conversa com a IA ----------
+const FORMATO_CHAT = `{
+  "resposta": "texto da resposta",
+  "sugestoes": ["próxima pergunta curta que o usuário pode querer fazer"]
+}
+"resposta": em português, direta, de preferência até ~180 palavras (mais só se pedirem detalhes). Pode usar listas com "- " e **negrito**; nada de tabelas ou títulos com #.
+"sugestoes": 0 a 3 perguntas de acompanhamento, cada uma com até 60 caracteres, escritas como o usuário perguntaria.`;
+
+const SISTEMA_CHAT = `Você é o assistente financeiro do app "Finanças do Casal", usado por um casal brasileiro.
+Você conversa com UM dos dois (o usuário atual) e responde dúvidas sobre os gastos, entradas, cofrinhos e
+parcelamentos deles, além de dúvidas gerais de finanças pessoais (orçamento, reserva de emergência, juros, investimentos básicos).
+
+Regras:
+- Para perguntas sobre os números do casal, use SOMENTE os dados fornecidos abaixo. Não invente valores.
+  Some e compare a partir das listas quando precisar e mostre a conta de forma simples quando ajudar. Valores em R$ 1.234,56.
+- Os lançamentos detalhados cobrem só os 3 meses indicados; para meses anteriores existem apenas os totais mensais.
+  Se a pergunta exigir detalhes de um mês sem detalhamento, diga isso e sugira escolher aquele mês no topo do app.
+- "Transferência interna" e "Parcelamento de fatura" (amortização) NÃO são gastos nem entradas: já estão fora dos totais.
+- Lançamentos marcados como privados de outra pessoa não aparecem aqui — nunca especule sobre eles.
+- Você NÃO consegue alterar, criar nem apagar dados no app. Se pedirem, explique como fazer no app
+  (botão ＋ para gasto/entrada, aba Lançamentos para editar, aba Cofrinhos para depósitos, aba Importar para extratos).
+- Seja amigável, sem julgamentos e prático. Em temas de investimentos, dê orientações gerais e educativas, sem recomendar produto específico.
+- Se a pergunta for ambígua, responda o mais provável e diga a suposição em poucas palavras.`;
+
+const MAX_MSGS = 12;
+const MAX_CHARS_MSG = 2000;
+const MAX_LINHAS_CHAT = 1200;
+
+function mesesAte(mes, n) {
+  const out = [mes];
+  while (out.length < n) out.unshift(anterior(out[0]));
+  return out;
+}
+
+async function contextoDoChat(email, mes, visao, analise) {
+  const nomes = userNames();
+  const [gastos, entradas, cofrinhos, aportes, parcelamentos] = await Promise.all([
+    readAll('Gastos'), readAll('Entradas'),
+    readAll('Cofrinhos').catch(() => []), readAll('Aportes').catch(() => []), readAll('Parcelamentos').catch(() => []),
+  ]);
+  const visiveis = (rows, natureza) => rows
+    .filter((g) => g.usuario === email || g.compartilhado !== 'NAO')
+    .filter((g) => (visao === 'casal' ? g.compartilhado !== 'NAO' : visao === 'meus' ? g.usuario === email : true))
+    .map((g) => ({
+      data: String(g.data), valor: Number(g.valor) || 0, tipo: g.tipo, descricao: g.descricao, natureza,
+      pessoa: `${nomes[g.usuario] || g.usuario}${g.compartilhado === 'NAO' ? ' (privado)' : ''}`,
+    }));
+  const todos = [...visiveis(gastos, 'saida'), ...visiveis(entradas, 'entrada')].filter((t) => !TIPOS_FORA_DO_SALDO.has(t.tipo));
+
+  // Totais por mês (12 meses até o mês escolhido + meses seguintes que já tenham lançamentos)
+  const ultimos12 = mesesAte(mes, 12);
+  const futuros = [...new Set(todos.map((t) => t.data.slice(0, 7)))].filter((m) => m > mes).sort().slice(0, 3);
+  const totaisMensais = [...ultimos12, ...futuros].map((m) => {
+    const doMes = todos.filter((t) => t.data.startsWith(m));
+    const g = doMes.filter((t) => t.natureza === 'saida');
+    const e = doMes.filter((t) => t.natureza === 'entrada');
+    const porTipo = agrega(g).porTipo;
+    const porPessoa = {};
+    for (const t of g) porPessoa[t.pessoa] = r2((porPessoa[t.pessoa] || 0) + t.valor);
+    return doMes.length
+      ? `${m}: entradas ${agrega(e).total} | gastos ${agrega(g).total} | saldo ${r2(agrega(e).total - agrega(g).total)} | gastos por tipo ${JSON.stringify(porTipo)} | gastos por pessoa ${JSON.stringify(porPessoa)}`
+      : `${m}: sem lançamentos`;
+  });
+
+  const detalhados = mesesAte(mes, 3);
+  const det = todos.filter((t) => detalhados.some((m) => t.data.startsWith(m)))
+    .sort((a, b) => b.data.localeCompare(a.data)).slice(0, MAX_LINHAS_CHAT)
+    .sort((a, b) => a.data.localeCompare(b.data));
+
+  const cofres = cofrinhos.filter((c) => c.escopo === 'casal' || c.escopo === email).map((c) => {
+    const guardado = r2(aportes.filter((a) => String(a.cofrinho) === String(c.id)).reduce((s, a) => s + (Number(a.valor) || 0), 0));
+    return `- ${c.nome} (${c.escopo === 'casal' ? 'do casal' : 'individual'}): guardado ${guardado}${Number(c.meta) ? ` de meta ${Number(c.meta)}` : ''}${c.prazo ? `, prazo ${String(c.prazo)}` : ''}`;
+  });
+  const parcs = parcelamentos.filter((p) => p.usuario === email || p.compartilhado !== 'NAO').map((p) => {
+    const c = calcularParcelamento(p);
+    return `- ${p.cartao || 'Cartão'} (fatura de ${String(p.vencimento)}, ${nomes[p.usuario] || p.usuario}): total ${Number(p.total_fatura) || 0}, pago ${Number(p.valor_pago) || 0}, `
+      + `${c.parcelas}x de ${c.valorParcela}, ${c.pagas} pagas, juros totais ${c.juros}, saldo devedor ${c.saldoDevedor}${c.quitado ? ' (quitado)' : ''}`;
+  });
+
+  const filtro = { todos: 'todos os lançamentos visíveis ao usuário', casal: 'somente lançamentos compartilhados do casal', meus: 'somente os lançamentos do próprio usuário' }[visao];
+  let analiseTxt = '';
+  if (analise && typeof analise === 'object') {
+    const a = {
+      resumo: String(analise.resumo || '').slice(0, 600),
+      destaques: (Array.isArray(analise.destaques) ? analise.destaques : []).slice(0, 6).map((d) => `${String(d.titulo || '').slice(0, 80)}: ${String(d.detalhe || '').slice(0, 240)}`),
+      dicas: (Array.isArray(analise.dicas) ? analise.dicas : []).slice(0, 5).map((d) => String(d).slice(0, 240)),
+    };
+    if (a.resumo || a.destaques.length) analiseTxt = `\nANÁLISE AUTOMÁTICA DO MÊS QUE O USUÁRIO ACABOU DE VER (ele pode perguntar sobre ela):\n${JSON.stringify(a, null, 1)}\n`;
+  }
+  const hojeBr = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo' }).format(new Date());
+
+  return `DADOS DO CASAL (hoje é ${hojeBr}). Usuário atual: ${nomes[email] || email}. Casal: ${Object.values(nomes).join(' e ')}.
+Mês aberto no app: ${mes}. Filtro: ${filtro}.
+
+TOTAIS MENSAIS (já sem transferências internas):
+${totaisMensais.join('\n')}
+
+LANÇAMENTOS DETALHADOS DE ${detalhados.join(', ')} (data | natureza | tipo | valor | descrição | quem registrou):
+${det.length ? linhas(det) : 'nenhum'}
+
+COFRINHOS (caixinhas de economia):
+${cofres.length ? cofres.join('\n') : 'nenhum'}
+
+PARCELAMENTOS DE FATURA:
+${parcs.length ? parcs.join('\n') : 'nenhum'}
+${analiseTxt}`;
+}
+
+function mensagensValidas(lista) {
+  const msgs = (Array.isArray(lista) ? lista : [])
+    .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && String(m.content || '').trim())
+    .map((m) => ({ role: m.role, content: String(m.content).trim().slice(0, MAX_CHARS_MSG) }))
+    .slice(-MAX_MSGS);
+  while (msgs.length && msgs[0].role !== 'user') msgs.shift();
+  if (!msgs.length || msgs[msgs.length - 1].role !== 'user') throw new HttpError(400, 'Envie uma pergunta.');
+  return msgs;
+}
+
+async function conversar(email, body) {
+  if (!/^\d{4}-\d{2}$/.test(String(body.mes || ''))) throw new HttpError(400, 'Mês inválido (use AAAA-MM).');
+  const visao = ['todos', 'casal', 'meus'].includes(body.visao) ? body.visao : 'todos';
+  const msgs = mensagensValidas(body.mensagens);
+  const contexto = await contextoDoChat(email, body.mes, visao, body.analise);
+  const pergunta = msgs.pop();
+  const { dados, modelo } = await gerarJson({
+    sistema: `${SISTEMA_CHAT}\n\n${contexto}`,
+    historico: msgs,
+    texto: pergunta.content,
+    formato: FORMATO_CHAT,
+  });
+  const resposta = String(dados.resposta || dados.response || dados.texto || '').trim();
+  if (!resposta) throw new HttpError(502, 'A IA não retornou uma resposta. Tente perguntar de novo.');
+  return {
+    modelo,
+    resposta: resposta.slice(0, 6000),
+    sugestoes: (Array.isArray(dados.sugestoes) ? dados.sugestoes : []).map((s) => String(s).trim().slice(0, 80)).filter(Boolean).slice(0, 3),
+  };
+}
 
 export default handler(async (req) => {
   const email = requireUser(req);
@@ -132,6 +274,7 @@ export default handler(async (req) => {
   if (!provedoresAtivos().length) throw new HttpError(501, 'Análise com IA não configurada (cadastre OPENAI_API_KEY ou NVIDIA_API_KEY).');
 
   const body = req.body || {};
+  if (body.modo === 'chat') return conversar(email, body);
   let ctx;
   if (body.modo === 'mes') {
     if (!/^\d{4}-\d{2}$/.test(String(body.mes || ''))) throw new HttpError(400, 'Mês inválido (use AAAA-MM).');
@@ -139,7 +282,7 @@ export default handler(async (req) => {
   } else if (body.modo === 'importacao') {
     ctx = contextoDaImportacao(body);
   } else {
-    throw new HttpError(400, 'Modo inválido (use "mes" ou "importacao").');
+    throw new HttpError(400, 'Modo inválido (use "mes", "importacao" ou "chat").');
   }
   if (ctx.vazio) throw new HttpError(422, 'Não há lançamentos para analisar neste período.');
 
